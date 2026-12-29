@@ -66,7 +66,6 @@ def describe_official_status_exception(exc: Exception) -> str:
     if isinstance(exc, OfficialStatusFetchError):
         return str(exc) or "官方状态 API 请求失败"
     name = type(exc).__name__
-    text = str(exc or "").strip()
     if isinstance(
         exc,
         (
@@ -80,10 +79,9 @@ def describe_official_status_exception(exc: Exception) -> str:
         return f"{name}: 请求超时"
     if isinstance(exc, httpx.HTTPStatusError):
         response = exc.response
-        return f"{name}: HTTP {response.status_code} {response.reason_phrase}"
-    if isinstance(exc, httpx.RequestError):
-        return f"{name}: {text or repr(exc)}"
-    return f"{name}: {text or repr(exc)}"
+        return f"{name}: HTTP {response.status_code}"
+    # Exception strings may include the configured proxy URL and credentials.
+    return f"{name}: 请检查网络、代理和状态页配置"
 
 
 def _label(raw: str, mapping: dict[str, str]) -> str:
@@ -196,6 +194,11 @@ def parse_official_status_payload(payload: dict[str, Any], fetched_at: str | Non
     )
 
 
+# One initial attempt, then at most two retries on subsequent polls.
+MAX_STATUS_DELIVERY_ATTEMPTS = 3
+StatusChangeCallback = Callable[[OfficialStatusSnapshot, str], Awaitable[None]]
+
+
 class OfficialStatusService:
     def __init__(self, cfg: PluginConfig, settings_repo: SettingsRepository):
         self.cfg = cfg
@@ -203,7 +206,8 @@ class OfficialStatusService:
         self._task: asyncio.Task | None = None
         self._running = False
         self._stop_event = asyncio.Event()
-        self._change_callback: Callable[[OfficialStatusSnapshot], Awaitable[None]] | None = None
+        self._change_callback: StatusChangeCallback | None = None
+        self._pending_groups: dict[str, int] = {}
         self._last_signature = ""
         self._last_attention_required = False
         self._last_snapshot: OfficialStatusSnapshot | None = None
@@ -215,7 +219,7 @@ class OfficialStatusService:
 
     def set_change_callback(
         self,
-        callback: Callable[[OfficialStatusSnapshot], Awaitable[None]] | None,
+        callback: StatusChangeCallback | None,
     ) -> None:
         self._change_callback = callback
 
@@ -261,6 +265,7 @@ class OfficialStatusService:
 
     def remove_notify_group(self, group_id: str) -> list[str]:
         groups = self.settings_repo.remove_official_status_notify_group(group_id)
+        self._pending_groups.pop(str(group_id).strip(), None)
         self.cfg.sync_runtime_lists(official_status_notify_group_ids=groups, write_back_raw=True)
         self._last_seen_raw_notify_groups = self._dedupe_clean_ids(
             self.cfg.read_official_status_notify_group_ids_from_raw()
@@ -273,10 +278,10 @@ class OfficialStatusService:
         if self._last_snapshot:
             last_status = _label(self._last_snapshot.indicator, INDICATOR_LABELS)
         if self._last_error:
-            last_status = f"最近失败：{self._last_error}"
+            last_status = "最近查询失败，请检查网络和代理设置"
         proxy_url = _to_text(getattr(self.cfg, "official_status_proxy_url", ""))
         if proxy_url:
-            proxy_mode = f"显式代理({proxy_url})"
+            proxy_mode = "显式代理"
         elif bool(getattr(self.cfg, "official_status_trust_env_proxy", True)):
             proxy_mode = "环境变量代理"
         else:
@@ -356,10 +361,10 @@ class OfficialStatusService:
             trust_env=trust_env_proxy,
             http2=False,
         ) as client:
-            for url in self._status_url_candidates():
+            for index, url in enumerate(self._status_url_candidates(), 1):
                 remaining = deadline - time.monotonic()
                 if remaining < 0.5:
-                    errors.append(f"{url}: TimeoutError: 总查询时间预算已耗尽")
+                    errors.append(f"接口 {index}: TimeoutError: 总查询时间预算已耗尽")
                     break
                 try:
                     response = await client.get(
@@ -377,8 +382,8 @@ class OfficialStatusService:
                     return snapshot
                 except Exception as exc:
                     error_text = describe_official_status_exception(exc)
-                    errors.append(f"{url}: {error_text}")
-                    logger.warning(f"[vrc_friend_radar] 官方状态 API 请求失败 url={url} err={error_text}")
+                    errors.append(f"接口 {index}: {error_text}")
+                    logger.warning(f"[vrc_friend_radar] 官方状态 API 请求失败 index={index} err={error_text}")
 
         detail = "；".join(errors) if errors else "没有可用的官方状态 API URL"
         raise OfficialStatusFetchError(detail)
@@ -397,14 +402,38 @@ class OfficialStatusService:
             elif signature_changed and (attention or self._last_attention_required):
                 should_notify = True
 
+        if should_notify:
+            self._pending_groups = dict.fromkeys(
+                self.get_effective_notify_groups(), MAX_STATUS_DELIVERY_ATTEMPTS
+            )
+        elif signature_changed:
+            # Never deliver a stale incident after a newer observation.
+            self._pending_groups.clear()
+        elif allow_notify and self._pending_groups:
+            subscribed = set(self.get_effective_notify_groups())
+            self._pending_groups = {
+                group: attempts for group, attempts in self._pending_groups.items()
+                if group in subscribed
+            }
+
         self._last_signature = signature
         self._last_attention_required = attention
-
-        if should_notify and self._change_callback:
-            try:
-                await self._change_callback(snapshot)
-            except Exception as exc:
-                logger.error(f"[vrc_friend_radar] 官方状态变更回调失败: {exc}", exc_info=True)
+        if allow_notify and self._change_callback:
+            for group_id in list(self._pending_groups):
+                if group_id not in self._pending_groups:
+                    continue  # A command unsubscribed this group during another send.
+                try:
+                    await self._change_callback(snapshot, group_id)
+                except Exception as exc:
+                    remaining = self._pending_groups.get(group_id, 0) - 1
+                    logger.warning(
+                        f"[vrc_friend_radar] 官方状态推送到群 {group_id} 失败，"
+                        f"剩余重试 {max(0, remaining)} 次: {type(exc).__name__}"
+                    )
+                    if remaining > 0:
+                        self._pending_groups[group_id] = remaining
+                        continue
+                self._pending_groups.pop(group_id, None)
         return snapshot
 
     async def _run_loop(self) -> None:
